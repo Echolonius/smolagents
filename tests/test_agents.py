@@ -2626,3 +2626,51 @@ def test_tool_calling_agents_raises_agent_execution_error_when_tool_raises():
     agent = ToolCallingAgent(model=FakeToolCallModel(), tools=[_sample_tool])
     with pytest.raises(AgentExecutionError):
         agent.execute_tool_call(_sample_tool.name, "sample")
+
+
+def test_tool_calling_agent_preserves_rejected_tool_call_in_memory():
+    class ScriptedModel(Model):
+        def __init__(self, calls):
+            super().__init__(model_id="scripted")
+            self.calls = calls
+            self.requests = []
+
+        def generate(self, messages, **kwargs):
+            self.requests.append(messages)
+            name, arguments = self.calls[len(self.requests) - 1]
+            call = ChatMessageToolCall(
+                id=f"call_{len(self.requests)}",
+                type="function",
+                function=ChatMessageToolCallFunction(name=name, arguments=arguments),
+            )
+            return ChatMessage(role=MessageRole.ASSISTANT, content="", tool_calls=[call])
+
+    # Case 1: AgentToolCallError (invalid arguments)
+    model = ScriptedModel([("final_answer", {"arguments": '{"answer": 81}'}), ("final_answer", {"answer": 81})])
+    agent = ToolCallingAgent(tools=[], model=model, max_steps=3, verbosity_level=-1)
+    assert agent.run("Return 81.") == 81
+    step = agent.memory.steps[1]
+    assert step.tool_calls is not None
+    assert len(step.tool_calls) == 1
+    assert step.tool_calls[0].name == "final_answer"
+    assert step.tool_calls[0].arguments == {"arguments": '{"answer": 81}'}
+    assistant_replay = model.requests[1][-2]
+    assert "Calling tools:" in assistant_replay.content[0]["text"]
+
+    # Case 2: AgentToolExecutionError (tool raises)
+    @tool
+    def failing_tool(x: str) -> str:
+        """Tool that always fails.
+        Args:
+            x: Input string.
+        """
+        raise ValueError("boom")
+
+    model2 = ScriptedModel([("failing_tool", {"x": "hi"}), ("final_answer", {"answer": "ok"})])
+    agent2 = ToolCallingAgent(tools=[failing_tool], model=model2, max_steps=3, verbosity_level=-1)
+    assert agent2.run("Try failing_tool.") == "ok"
+    step2 = agent2.memory.steps[1]
+    assert step2.tool_calls is not None
+    assert len(step2.tool_calls) == 1
+    assert step2.tool_calls[0].name == "failing_tool"
+    assert step2.tool_calls[0].arguments == {"x": "hi"}
